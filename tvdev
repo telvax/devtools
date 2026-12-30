@@ -4,6 +4,7 @@
 set -eu
 
 VERSION="0.1.0"
+[ -f "${CARGO_HOME:-$HOME/.cargo}/env" ] && . "${CARGO_HOME:-$HOME/.cargo}/env"
 ROOT="${TVDEV_ROOT:-$HOME/.telvax/devtools}"
 SHIMS="${TVDEV_SHIMS:-$ROOT/shims}"
 
