@@ -1,0 +1,175 @@
+#!/bin/sh
+# tvdev — local development and build tools for Telvax contributors (RFC 0037).
+# POSIX sh so it bootstraps on MSYS2 / Cygwin without a Rust toolchain.
+set -eu
+
+VERSION="0.1.0"
+ROOT="${TVDEV_ROOT:-$HOME/.telvax/devtools}"
+SHIMS="${TVDEV_SHIMS:-$ROOT/shims}"
+
+say() { printf '%s\n' "$*"; }
+warn() { printf 'WARN: %s\n' "$*" >&2; }
+die() { printf 'error: %s\n' "$*" >&2; exit 1; }
+
+platform() {
+    uname -s
+    case "${MSYSTEM:-}${OSTYPE:-}" in
+        MINGW64_NT*|MINGW32_NT*) printf 'MSYS2 MinGW (%s)\n' "${MSYSTEM:-mingw}" ;;
+        MSYS_NT*) printf 'MSYS2 MSYS\n' ;;
+    esac
+}
+
+check_tool() {
+    name=$1
+    fix=$2
+    if command -v "$name" >/dev/null 2>&1; then
+        say "[OK]   $name: $(command -v "$name")"
+    else
+        say "[WARN] $name: missing"
+        say "       fix: $fix"
+    fi
+}
+
+doctor() {
+    say "tvdev $VERSION — $(platform)"
+    check_tool rustc "rustup toolchain install stable"
+    check_tool cargo "rustup toolchain install stable"
+    check_tool rustup "https://rustup.rs"
+    check_tool git "install git"
+    check_tool cmake "install cmake (needed for some native dependencies)"
+    check_tool clang "install clang / libclang"
+    case "$(uname -s)" in
+        MINGW*|MSYS*|CYGWIN*)
+            check_tool dlltool "pacman -S --needed mingw-w64-ucrt-x86_64-binutils"
+            ;;
+    esac
+    if command -v df >/dev/null 2>&1; then
+        avail=$(df -P "${TMPDIR:-/tmp}" | awk 'NR==2 {print $4}')
+        say "[OK]   free disk in ${TMPDIR:-/tmp}: ${avail} KiB"
+    fi
+    if command -v cargo >/dev/null 2>&1; then
+        say "[INFO] rustc: $(rustc --version 2>/dev/null || echo unknown)"
+        say "[INFO] cache: $(du -sh "${CARGO_HOME:-$HOME/.cargo}" 2>/dev/null | awk '{print $1}')"
+    fi
+    say "Doctor complete."
+}
+
+manifest_value() {
+    key=$1
+    file=${TVDEV_MANIFEST:-.tvdev.toml}
+    [ -f "$file" ] || return 0
+    sed -n "s/^[[:space:]]*${key}[[:space:]]*=[[:space:]]*[\"']\{0,1\}\([^\"']*\)[\"']\{0,1\}.*/\1/p" "$file" | head -n 1
+}
+
+check() {
+    [ -f Cargo.toml ] || die "run tvdev check inside a Telvax checkout"
+    fmt_cmd=$(manifest_value check_fmt)
+    build_cmd=$(manifest_value check_build)
+    [ -n "$fmt_cmd" ] || fmt_cmd="cargo fmt --all --check"
+    [ -n "$build_cmd" ] || build_cmd="cargo check --workspace"
+    say "[1/2] $fmt_cmd"
+    sh -c "$fmt_cmd"
+    say "[2/2] $build_cmd"
+    sh -c "$build_cmd"
+    say "Gate passed."
+}
+
+build() {
+    branch=""
+    prefix="$ROOT/builds"
+    while [ "$#" -gt 0 ]; do
+        case "$1" in
+            --branch) branch=${2:-}; shift 2 ;;
+            --prefix) prefix=${2:-}; shift 2 ;;
+            *) die "unknown option: $1" ;;
+        esac
+    done
+    [ -n "$branch" ] || die "tvdev build needs --branch <name>"
+    mkdir -p "$prefix"
+    git fetch origin "$branch" --quiet
+    wt="$ROOT/worktrees/$branch"
+    if [ ! -d "$wt" ]; then
+        git worktree add "$wt" "origin/$branch" --quiet
+    else
+        git -C "$wt" reset --hard "origin/$branch" --quiet
+    fi
+    say "Building $branch in $wt"
+    (cd "$wt" && cargo build --release --bin telvax --bin tvpm)
+    target="$wt/target/release"
+    ext=""
+    case "$(uname -s)" in MINGW*|MSYS*|CYGWIN*) ext=".exe" ;; esac
+    cp "$target/telvax$ext" "$prefix/telvax-$branch$ext"
+    cp "$target/tvpm$ext" "$prefix/tvpm-$branch$ext"
+    say "Artifacts in $prefix:"
+    say "  telvax-$branch$ext"
+    say "  tvpm-$branch$ext"
+}
+
+shim() {
+    name=$1
+    target=$2
+    mkdir -p "$SHIMS"
+    if [ -z "$target" ] || [ ! -x "$target" ]; then
+        rm -f "$SHIMS/$name"
+        say "Removed $SHIMS/$name"
+        return 0
+    fi
+    printf '#!/bin/sh\nexec "%s" "$@"\n' "$target" > "$SHIMS/$name"
+    chmod +x "$SHIMS/$name"
+    say "$SHIMS/$name -> $target"
+}
+
+use() {
+    channel=${1:-}
+    case "$channel" in
+        dev|rc|stable) ;;
+        *) die "usage: tvdev use dev|rc|stable" ;;
+    esac
+    bin="$ROOT/channels/$channel/bin"
+    [ -d "$bin" ] || die "channel '$channel' is not installed in $bin"
+    shim telvax "$bin/telvax"
+    shim tvpm "$bin/tvpm"
+    say "Active channel: $channel (shims in $SHIMS)"
+}
+
+why() {
+    say "tvdev $VERSION"
+    say "branch: $(git rev-parse --abbrev-ref HEAD 2>/dev/null || echo none)"
+    say "checkout: $(git rev-parse --show-toplevel 2>/dev/null || echo none)"
+    for ch in dev rc stable; do
+        bin="$ROOT/channels/$ch/bin/telvax"
+        if [ -x "$bin" ]; then
+            say "channel $ch: $("$bin" --version 2>/dev/null || echo installed)"
+        else
+            say "channel $ch: not installed"
+        fi
+    done
+    say "shims: $SHIMS"
+    if command -v gh >/dev/null 2>&1; then
+        say "last CI:"
+        gh run list --limit 3 --json displayTitle,status,conclusion 2>/dev/null || true
+    fi
+}
+
+usage() {
+    say "tvdev $VERSION — Telvax contributor tools"
+    say ""
+    say "usage: tvdev <command> [options]"
+    say "  doctor                 Detect platform and toolchain prerequisites"
+    say "  check                  Run the develop gate (fmt + cargo check)"
+    say "  build --branch N [--prefix DIR]   Build telvax/tvpm from branch N"
+    say "  use dev|rc|stable      Switch active channel shims"
+    say "  why                    Report branch, channels and last CI status"
+}
+
+cmd=${1:-usage}
+shift || true
+case "$cmd" in
+    doctor) doctor ;;
+    check) check ;;
+    build) build "$@" ;;
+    use) use "$@" ;;
+    why) why ;;
+    -h|--help|usage) usage ;;
+    *) die "unknown command '$cmd' (try tvdev --help)" ;;
+esac
